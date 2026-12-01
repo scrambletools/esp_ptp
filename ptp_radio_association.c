@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 static const char *TAG = "ptp_radio_assoc";
 
@@ -37,27 +38,50 @@ ESP_EVENT_DEFINE_BASE(PTP_RADIO_ASSOCIATION_EVENT);
  * not report at all. */
 #define RADIO_ASSOCIATION_REFRESH_MS 5000
 
+_Static_assert(PTP_WIFI_STATION_FTM_INITIATOR == HOSTED_AVB_STATION_FTM_INITIATOR &&
+                   PTP_WIFI_STATION_LISTED == HOSTED_AVB_STATION_LISTED &&
+                   PTP_WIFI_ASSOCIATIONS_MAX == HOSTED_AVB_ASSOCIATIONS_MAX,
+               "station flags pass through unchanged");
+
+#if CONFIG_ESP_PTP_WIFI_AP_REQUIRE_FTM_INITIATOR
+#define NOT_ADVERTISED "not advertised, not served"
+#else
+#define NOT_ADVERTISED "not advertised"
+#endif
+
 static int s_port_index = -1;
 static volatile bool s_any_report;
 static uint32_t s_radio_boot;
 static uint32_t s_logged_generation;
+static uint8_t s_logged_flags[HOSTED_AVB_ASSOCIATIONS_MAX];
 
 static void on_associations(uint32_t msg_id, const uint8_t *data,
                             size_t data_len, void *user) {
   (void)msg_id;
   (void)user;
-  if (data == NULL || data_len != sizeof(hosted_avb_associations_t)) {
+  /* Version 1 has its exact size. Version 2 or later carries station
+   * flags, and anything a later version appends is not read. A version
+   * 1 report goes on with its flags 0: nothing known. */
+  hosted_avb_associations_v2_t report = {0};
+  if (data == NULL || data_len < sizeof(report.report)) {
     return;
   }
-  const hosted_avb_associations_t *report =
-      (const hosted_avb_associations_t *)data;
-  if (report->version != HOSTED_AVB_ASSOCIATIONS_VERSION ||
-      report->count > HOSTED_AVB_ASSOCIATIONS_MAX) {
+  uint8_t version = data[offsetof(hosted_avb_associations_t, version)];
+  if (version == HOSTED_AVB_ASSOCIATIONS_VERSION &&
+      data_len == sizeof(report.report)) {
+    memcpy(&report.report, data, sizeof(report.report));
+  } else if (version >= HOSTED_AVB_ASSOCIATIONS_VERSION_STATIONS &&
+             data_len >= sizeof(report)) {
+    memcpy(&report, data, sizeof(report));
+  } else {
+    return;
+  }
+  if (report.report.count > HOSTED_AVB_ASSOCIATIONS_MAX) {
     return;
   }
   /* A full event queue drops the report; the next refresh repeats it. */
-  (void)esp_event_post(PTP_RADIO_ASSOCIATION_EVENT, 0, report,
-                       sizeof(*report), 0);
+  (void)esp_event_post(PTP_RADIO_ASSOCIATION_EVENT, 0, &report,
+                       sizeof(report), 0);
 }
 
 static void reconcile_associations(void *arg, esp_event_base_t base,
@@ -65,10 +89,11 @@ static void reconcile_associations(void *arg, esp_event_base_t base,
   (void)arg;
   (void)base;
   (void)id;
-  const hosted_avb_associations_t *report = data;
-  if (s_port_index < 0 || report == NULL) {
+  const hosted_avb_associations_v2_t *event = data;
+  if (s_port_index < 0 || event == NULL) {
     return;
   }
+  const hosted_avb_associations_t *report = &event->report;
   s_any_report = true;
   bool new_boot = report->radio_boot != s_radio_boot;
   s_radio_boot = report->radio_boot;
@@ -86,17 +111,31 @@ static void reconcile_associations(void *arg, esp_event_base_t base,
   }
   bool accepted = ptpd_wifi_association_reconcile(
       s_port_index, report->radio_boot, report->generation, report->macs,
-      report->count);
-  if (accepted && (new_boot || report->generation != s_logged_generation)) {
+      report->count, event->station_flags);
+  if (accepted && (new_boot || report->generation != s_logged_generation ||
+                   memcmp(event->station_flags, s_logged_flags,
+                          sizeof(s_logged_flags)) != 0)) {
     s_logged_generation = report->generation;
+    memcpy(s_logged_flags, event->station_flags, sizeof(s_logged_flags));
     ESP_LOGI(TAG, "Coprocessor %08lx associations, generation %lu: %u",
              (unsigned long)report->radio_boot,
              (unsigned long)report->generation, (unsigned)report->count);
+    for (unsigned i = 0; i < report->count; i++) {
+      const uint8_t *mac = report->macs[i];
+      uint8_t flags = event->station_flags[i];
+      ESP_LOGI(TAG, "  station %02x:%02x:%02x:%02x:%02x:%02x FTM initiator %s",
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+               !(flags & HOSTED_AVB_STATION_LISTED) ? "unknown"
+               : (flags & HOSTED_AVB_STATION_FTM_INITIATOR)
+                   ? "advertised"
+                   : NOT_ADVERTISED);
+    }
   }
 }
 
 static void request_associations(void) {
-  static const uint8_t request = HOSTED_AVB_ASSOCIATIONS_VERSION;
+  /* The newest report this host reads; an older coprocessor ignores it. */
+  static const uint8_t request = HOSTED_AVB_ASSOCIATIONS_VERSION_STATIONS;
   static esp_err_t s_last_result = ESP_OK;
   esp_err_t result = hosted_avb_peer_send(
       HOSTED_AVB_MSG_ASSOCIATIONS_REQ, &request, sizeof(request));

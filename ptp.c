@@ -763,7 +763,8 @@ bool ptpd_wifi_association_snapshot(int port_index,
 }
 
 bool ptpd_wifi_association_reconcile(int port_index, uint32_t radio_boot,
-    uint32_t radio_generation, const uint8_t macs[][6], unsigned count) {
+    uint32_t radio_generation, const uint8_t macs[][6], unsigned count,
+    const uint8_t station_flags[]) {
   if (port_index < 0 || port_index >= CONFIG_ESP_PTP_NUM_PORTS) return false;
   bool accepted = false, changed = false;
   portENTER_CRITICAL(&s_peer_lock);
@@ -773,7 +774,8 @@ bool ptpd_wifi_association_reconcile(int port_index, uint32_t radio_boot,
         port->medium == ptp_port_medium_wifi_ftm && port->wifi_mode == ptp_port_wifi_mode_ap) {
       uint32_t previous = port->wifi_peers.generation;
       accepted = ptp_wifi_peers_reconcile(&port->wifi_peers, radio_boot,
-                                           radio_generation, macs, count);
+                                           radio_generation, macs, count,
+                                           station_flags);
       changed = accepted && previous != port->wifi_peers.generation;
       if (accepted)
         port->wifi_peers.unreported = false;
@@ -2951,7 +2953,7 @@ static void ptp_wifi_ap_capable_send(struct ptp_state_s *state, int index, bool 
     ptp_wifi_peer_t *peer = &port->wifi_peers.entries[slot];
     bool publishable = ptp_wifi_peers_publishable(&port->wifi_peers);
     uint32_t token = ptp_capable_schedule_begin(&peer->transmit,
-                                               enabled && publishable && peer->associated, now_us);
+        enabled && publishable && ptp_wifi_peer_servable(peer), now_us);
     uint32_t association = peer->association;
     uint16_t sequence = peer->transmit.sequence;
     int8_t interval = peer->transmit.advertised_interval;
@@ -5008,7 +5010,7 @@ static void ptp_daemon(void *task_param) {
           !ptp_wifi_peers_publishable(&port->wifi_peers)) continue;
       for (unsigned slot = 0; slot < PTP_WIFI_PEERS_MAX; ++slot) {
         ptp_wifi_peer_t *peer = &port->wifi_peers.entries[slot];
-        if (peer->associated)
+        if (ptp_wifi_peer_servable(peer))
           wait_ms = ptp_capable_schedule_wait_ms(&peer->transmit, capable_now, wait_ms);
       }
     }

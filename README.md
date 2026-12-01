@@ -329,6 +329,13 @@ transfer and Espressif's pre-release PTP-compatible FTM libraries
   §12.7 Follow_Up element need the Espressif PTP-compatible FTM API,
   which is not in a released ESP-IDF yet. Per-association PortSync/MD
   state machines (12.1.3) are partial.
+- A station is 802.1AS-capable over FTM only if it advertises FTM
+  Initiator. An access point on a coprocessor takes each station's bit
+  from the coprocessor's association report (esp_hosted_avb 0.12.0 on an
+  IDF with Espressif's FTM time-sync patch), logs it with the
+  association line, and with ESP_PTP_WIFI_AP_REQUIRE_FTM_INITIATOR (on
+  by default) sends no Signaling or Announce to a station without it.
+  A station the coprocessor has not reported on is served as before.
 - Not measured yet: B.1.3.2 wander generation (TDEV) of the
   free-running LocalClock, which needs continuous phase samples at
   30 Hz or more for at least 120 s; and B.1.3.1 on the ESP32-C6.

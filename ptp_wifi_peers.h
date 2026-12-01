@@ -9,6 +9,7 @@
 
 typedef struct {
     bool associated, bound, sync_stopped;
+    uint8_t station_flags; /* PTP_WIFI_STATION_*, 0 until the radio reports */
     uint8_t mac[6], port_identity[10];
     uint32_t association, sync_revision;
     ptp_capable_receive_t capable;
@@ -33,6 +34,21 @@ static inline bool ptp_wifi_peers_publishable(const ptp_wifi_peers_t *peers)
             peers->reconciled_generation == peers->generation));
 #else
     return peers != NULL;
+#endif
+}
+
+/* 802.1AS-2020 clause 12 times a station with FTM the station starts, so
+ * one whose radio report says it does not advertise FTM Initiator is not
+ * 802.1AS-capable: no Signaling or Announce goes to it and its Signaling
+ * binds nothing. A station the radio has not reported on is served. */
+static inline bool ptp_wifi_peer_servable(const ptp_wifi_peer_t *peer)
+{
+#if CONFIG_ESP_PTP_WIFI_AP_REQUIRE_FTM_INITIATOR
+    return peer->associated &&
+        (!(peer->station_flags & PTP_WIFI_STATION_LISTED) ||
+         (peer->station_flags & PTP_WIFI_STATION_FTM_INITIATOR));
+#else
+    return peer->associated;
 #endif
 }
 
@@ -92,7 +108,7 @@ static inline bool ptp_wifi_peers_capable(ptp_wifi_peers_t *peers,
     const ptp_capable_message_t *message, int64_t now_us)
 {
     ptp_wifi_peer_t *peer = ptp_wifi_peers_find(peers, mac);
-    if (!peer || peer->association != association ||
+    if (!peer || peer->association != association || !ptp_wifi_peer_servable(peer) ||
         (!message->source_port[8] && !message->source_port[9])) return false;
     if (peer->bound && memcmp(peer->port_identity, message->source_port, 10)) {
         peer->capable.valid = false;
@@ -166,6 +182,7 @@ static inline bool ptp_wifi_peers_snapshot(const ptp_wifi_peers_t *peers,
         const ptp_wifi_peer_t *peer = &peers->entries[slot];
         if (!peer->associated) continue;
         if (!peer->association) return false;
+        if (!ptp_wifi_peer_servable(peer)) continue;
         ptp_wifi_association_entry_t *entry = &next.entries[next.count++];
         memcpy(entry->mac, peer->mac, sizeof(entry->mac));
         entry->port_number = ptp_wifi_association_port(physical_port, physical_count, slot);
@@ -178,9 +195,28 @@ static inline bool ptp_wifi_peers_snapshot(const ptp_wifi_peers_t *peers,
     return true;
 }
 
-/* Reset media state at a new radio lifetime, preserving surviving logical slots. */
+/* Takes the radio's station flags for the listed peers. The flags of one
+ * association do not change, but a report without them can come first. */
+static inline void ptp_wifi_peers_station_flags(ptp_wifi_peers_t *peers,
+    const uint8_t macs[][6], unsigned count, const uint8_t station_flags[])
+{
+    if (!station_flags) return;
+    for (unsigned index = 0; index < count; ++index) {
+        ptp_wifi_peer_t *peer = ptp_wifi_peers_find(peers, macs[index]);
+        if (!peer || !(station_flags[index] & PTP_WIFI_STATION_LISTED)) continue;
+        peer->station_flags = station_flags[index];
+        if (!ptp_wifi_peer_servable(peer)) {
+            peer->bound = false;
+            peer->capable.valid = false;
+        }
+    }
+}
+
+/* Reset media state at a new radio lifetime, preserving surviving logical slots.
+ * station_flags, in macs order, may be NULL. */
 static inline bool ptp_wifi_peers_reconcile(ptp_wifi_peers_t *peers,
-    uint32_t radio_boot, uint32_t radio_generation, const uint8_t macs[][6], unsigned count)
+    uint32_t radio_boot, uint32_t radio_generation, const uint8_t macs[][6], unsigned count,
+    const uint8_t station_flags[])
 {
     if (!peers || !radio_boot || !radio_generation || count > PTP_WIFI_PEERS_MAX ||
         (!macs && count)) return false;
@@ -205,7 +241,9 @@ static inline bool ptp_wifi_peers_reconcile(ptp_wifi_peers_t *peers,
                     if (!memcmp(peer->mac, macs[index], 6)) { found = true; break; }
                 if (!found) return false;
             }
-            return associated == count;
+            if (associated != count) return false;
+            ptp_wifi_peers_station_flags(peers, macs, count, station_flags);
+            return true;
         }
     }
     for (unsigned slot = 0; slot < PTP_WIFI_PEERS_MAX; ++slot) {
@@ -219,6 +257,7 @@ static inline bool ptp_wifi_peers_reconcile(ptp_wifi_peers_t *peers,
     ptp_wifi_peers_advance(peers);
     for (unsigned index = 0; index < count; ++index)
         (void)ptp_wifi_peers_join(peers, macs[index]);
+    ptp_wifi_peers_station_flags(peers, macs, count, station_flags);
     peers->radio_boot = radio_boot;
     peers->radio_generation = radio_generation;
     peers->reconciled_generation = peers->generation;

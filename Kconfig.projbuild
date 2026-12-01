@@ -481,6 +481,22 @@ menu "PTP Daemon Configuration"
             default y if (ESP_PTP_PORT1_MEDIUM_WIFI_FTM && ESP_PTP_PORT1_WIFI_MODE_AP && (ESP_PTP_PORT1_HOST_IF_SDIO || ESP_PTP_PORT1_HOST_IF_SPI))
             default n
 
+        config ESP_PTP_WIFI_AP_REQUIRE_FTM_INITIATOR
+            bool "Serve only stations that advertise FTM Initiator"
+            default y
+            depends on ESP_PTP_HAS_AP_VIA_COPROCESSOR
+            help
+                802.1AS-2020 clause 12 times a station with FTM that the
+                station starts, so a station that does not advertise FTM
+                Initiator in its Extended Capabilities is not
+                802.1AS-capable. With this on, the access point sends no
+                gPTP-capable Signaling or Announce to such a station and
+                its Signaling binds nothing. The coprocessor reports each
+                station's bit from esp_hosted_avb 0.12.0 on an IDF with
+                Espressif's FTM time-sync patch; a station it has not
+                reported on is served as before. Either way the
+                association log line says what each station advertises.
+
         config ESP_PTP_FTM_RANGING
             bool "Range the access point with FTM"
             default y

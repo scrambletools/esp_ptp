@@ -4,6 +4,12 @@
 
 #define PTP_WIFI_ASSOCIATIONS_MAX 16
 
+/* A station's flags from the radio's association report: LISTED says
+ * the radio reported on the station, FTM_INITIATOR that it advertises
+ * FTM Initiator. The values are esp_hosted_avb's. */
+#define PTP_WIFI_STATION_FTM_INITIATOR 0x01
+#define PTP_WIFI_STATION_LISTED        0x80
+
 typedef struct {
     uint8_t mac[6];
     uint16_t port_number;
@@ -34,9 +40,11 @@ static inline uint16_t ptp_wifi_association_port(unsigned physical_port,
 bool ptpd_wifi_association_snapshot(int port_index,
                                     ptp_wifi_association_snapshot_t *snapshot);
 
-/* Called after crossing the host event loop with an authoritative radio snapshot. */
+/* Called after crossing the host event loop with an authoritative radio snapshot.
+ * station_flags, in macs order, may be NULL where the radio reports none. */
 bool ptpd_wifi_association_reconcile(int port_index, uint32_t radio_boot,
-    uint32_t radio_generation, const uint8_t macs[][6], unsigned count);
+    uint32_t radio_generation, const uint8_t macs[][6], unsigned count,
+    const uint8_t station_flags[]);
 
 /* The radio does not report its associations: serve the stations the host's
  * association events give until it does. */
